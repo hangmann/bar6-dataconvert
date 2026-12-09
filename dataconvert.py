@@ -13,9 +13,9 @@ Supported input formats:
   mt4hst       MT4 .hst binary history file (versions 400 and 401)
   mt5          MT5 bar CSV  (same layout as MT4, tab or comma delimited)
   tradingview  TradingView export  (time, open, high, low, close, volume)
-  ninjatrader  NinjaTrader bar CSV  (date+time, or a daily bar's date alone; ; or , separated)
+  ninjatrader  NinjaTrader bar CSV  (date+time; ; or , separated)
   tradestation TradeStation bar CSV  (Date, Time, Open, High, Low, Close, ...)
-  binance      Binance historical klines (data.binance.vision ZIP/CSV, ms timestamps)
+  binance      Binance historical klines (data.binance.vision CSV, unpacked from its ZIP download; ms timestamps)
   bybit        Bybit / Kraken / generic crypto exchange OHLCV CSV (Unix seconds)
   generic      Auto-detect any OHLCV CSV (column names or positional)
 
@@ -35,6 +35,15 @@ CLI usage:
 
   --tz is required for the formats that store a local clock (mt4, mt5, mt4hst,
   mt5ticks, ninjatrader, ninjatraderticks, tradestation, generic, genericticks).
+
+  A bar file holds bars of 1, 5, 10, 15, 30 or 60 minutes (--tf). Ticks
+  become bars of --tf minutes; a bar file is written at the size of its bars
+  only: one whose bars are not --tf minutes apart (the median spacing) is
+  refused, and the message names the --tf to use.
+
+  Dates with the year last (02/01/2024) are read day first or month first as
+  the file's dates decide; --date-order dmy|mdy gives the order of a file
+  none of whose dates has a day above 12, which is refused without it.
 
 Utility commands:
   python dataconvert.py --info FILE.bin       Show header info of a .bin file
@@ -71,6 +80,7 @@ import struct
 import sys
 import threading
 import zipfile
+from contextvars import ContextVar
 from operator import itemgetter
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -116,7 +126,15 @@ assert TICK_SIZE   == 32, f"Tick size mismatch: {TICK_SIZE}"
 Bar = Dict[str, Any]
 ProgressFn = Optional[Callable[[str], None]]
 
-TIMEFRAMES = [1, 2, 3, 4, 5, 10, 15, 30, 60, 120, 240, 1440]
+#: The bar sizes a bar file is written with, in minutes: the ones partiqon
+#: works with. A bar source is written with the size of its bars only (see
+#: "The spacing of the bars"); ticks are made into bars of one of these.
+TIMEFRAMES = [1, 5, 10, 15, 30, 60]
+
+
+def _sizes_text() -> str:
+    """'1, 5, 10, 15, 30 or 60', from TIMEFRAMES."""
+    return ", ".join(str(t) for t in TIMEFRAMES[:-1]) + " or %d" % TIMEFRAMES[-1]
 
 # A record time outside this window is a corrupt field, not history: 1990-01-01
 # and 2100-01-01 in epoch milliseconds. Partiqon's upload holds a file to the
@@ -638,6 +656,151 @@ def _seconds(field: str, fraction: bool) -> Tuple[int, int]:
     return int(whole), int(frac[:6].ljust(6, "0")) if frac else 0
 
 
+# ── Dates with the year last: day first or month first ──────────────────────
+#
+# 02/01/2024 is 2 January in most of Europe and 1 February in the US; the
+# text alone does not say which. A date with slashes or dashes and the year
+# last (DD/MM/YYYY, MM/DD/YYYY, DD-MM-YYYY, MM-DD-YYYY) is therefore read in
+# one order for the whole FILE, and the file's own dates decide it:
+#
+#   * a date that is a calendar date only day first (13/01/2024, 30/04/2024)
+#     makes the file day first; one that is a date only month first
+#     (01/13/2024) makes it month first;
+#   * a file with dates of both kinds is refused: one order reads only part of
+#     its rows correctly;
+#   * a file none of whose dates decides it (every day 12 or lower) is refused
+#     with the two readings of its first date, and --date-order dmy|mdy (in
+#     the window: Date order) reads it in the order given. A date of the
+#     other order in such a file refuses it too.
+#   * A TradeStation export writes MM/DD/YYYY: its order is month first
+#     unless --date-order says otherwise, and a date only day first in it
+#     refuses it.
+#
+# The order is known only once every row has been read, so a conversion reads
+# the file month first, as these dates were always read, and reads it once
+# more, day first, when its rows show that order (convert, _ReadAgain). The
+# log says the order in a line starting "Dates:".
+
+#: The two orders of a date with the year last: --date-order's values.
+DATE_ORDERS = ("dmy", "mdy")
+_ORDER_WORDS = {"dmy": "day first", "mdy": "month first"}
+#: Formats whose exports write such dates in one order, and why it is that order.
+FORMAT_DATE_ORDER = {"tradestation": ("mdy", "the TradeStation export's MM/DD/YYYY")}
+_MONTHS = ("January", "February", "March", "April", "May", "June", "July",
+           "August", "September", "October", "November", "December")
+
+
+def _calendar_date(year: int, month: int, day: int) -> Optional[str]:
+    """'2 January 2024', or None when there is no such date."""
+    try:
+        datetime(year, month, day)
+    except ValueError:
+        return None
+    return f"{day} {_MONTHS[month - 1]} {year}"
+
+
+class DateOrderUnknown(ValueError):
+    """A file's dates put the year last and the file does not show, or does
+    not keep to, one order of day and month. Raised before anything is
+    written. `reason` is the message without the command-line option, for the
+    window, which offers the order in its Date order field."""
+
+    def __init__(self, reason: str, option: str = ""):
+        self.reason, self.option = reason, option
+        super().__init__(reason + (" " + option if option else ""))
+
+
+class _ReadAgain(Exception):
+    """The rows of a file read month first showed it is day first: convert
+    reads it once more in `order` (see "Dates with the year last")."""
+
+    def __init__(self, order: str, because: str):
+        super().__init__(order)
+        self.order, self.because = order, because
+
+
+class _DateOrder:
+    """The order of the year-last dates of ONE file: the order given (and
+    `why`, said in the log: --date-order, the format, or the date that decided
+    a second reading), else the reading used so far (month first) and what
+    the dates seen so far say about the order."""
+
+    def __init__(self, given: Optional[str] = None, why: str = "as given"):
+        if given is not None and given not in DATE_ORDERS:
+            raise ValueError(f"A date order is one of {', '.join(DATE_ORDERS)}; got {given!r}.")
+        self.given = given
+        self.why = why
+        self.seen = 0                   # year-last dates read
+        self.first: Optional[str] = None
+        self.day_first: Optional[str] = None     # first date that is one only day first
+        self.month_first: Optional[str] = None   # first date that is one only month first
+        self._kinds: Dict[Tuple[int, int, int], int] = {}
+
+    def month_day(self, a: int, b: int, year: int, text: str) -> Tuple[int, int]:
+        """(month, day) of the year-last date `text` = a/b/year, in the order
+        this file is read in, noting what the date says about the order."""
+        self.seen += 1
+        if self.first is None:
+            self.first = text
+        kind = self._kinds.get((a, b, year))
+        if kind is None:
+            dmy = _calendar_date(year, b, a) is not None
+            mdy = _calendar_date(year, a, b) is not None
+            kind = 1 if dmy and not mdy else 2 if mdy and not dmy else 0
+            self._kinds[(a, b, year)] = kind
+        if kind == 1 and self.day_first is None:
+            self.day_first = text
+        elif kind == 2 and self.month_first is None:
+            self.month_first = text
+        return (b, a) if self.given == "dmy" else (a, b)
+
+    def _readings(self, text: str) -> str:
+        a, b, year = (int(x) for x in re.split(r"[/\-]", text))
+        return (f"{text} is {_calendar_date(year, b, a)} day first and "
+                f"{_calendar_date(year, a, b)} month first")
+
+    def settle(self, progress: ProgressFn = None) -> None:
+        """After the file's rows are read and before anything is written:
+        raise DateOrderUnknown when the file's year-last dates do not decide
+        the order or do not keep to one, raise _ReadAgain when they are day
+        first and were read month first, and say the order read."""
+        if not self.seen:
+            return
+        if self.given is not None:
+            other = self.month_first if self.given == "dmy" else self.day_first
+            if other is not None:
+                raise DateOrderUnknown(
+                    f"The dates are read {_ORDER_WORDS[self.given]} ({self.why}), and the "
+                    f"file holds {other}, a date only "
+                    f"{_ORDER_WORDS['mdy' if self.given == 'dmy' else 'dmy']}: the file "
+                    f"has dates in both orders, and one order reads only part of them "
+                    f"correctly. Nothing was written.")
+            if progress:
+                progress(f"Dates: {_ORDER_WORDS[self.given]} ({self.why}).")
+            return
+        if self.day_first is not None and self.month_first is not None:
+            raise DateOrderUnknown(
+                f"The file has dates in both orders of day and month: {self.day_first} "
+                f"is a date only day first, {self.month_first} only month first. One "
+                f"order reads only part of them correctly. Nothing was written.")
+        if self.day_first is not None:
+            raise _ReadAgain("dmy", self.day_first)
+        if self.month_first is None:
+            raise DateOrderUnknown(
+                f"The dates of this file put the year last and none of them has a day "
+                f"above 12, so each reads as a date day first and month first: "
+                f"{self._readings(self.first)}. Nothing was written.",
+                "--date-order dmy reads them day first, --date-order mdy month first.")
+        if progress:
+            progress(f"Dates: month first ({self.month_first} is a date only month first).")
+
+
+#: The date order of the conversion running in this thread (convert sets it);
+#: None for a direct call of parse_ts, which reads such a date month first.
+_DATE_ORDER: "ContextVar[Optional[_DateOrder]]" = ContextVar("dataconvert_date_order",
+                                                             default=None)
+
+
 def parse_ts(date_str: str, time_str: str = "", tz: Optional[tzinfo] = None,
              clock: Optional[SourceClock] = None, fraction: bool = False) -> int:
     """Parse various date/time strings -> Unix milliseconds. Returns 0 on failure.
@@ -651,8 +814,8 @@ def parse_ts(date_str: str, time_str: str = "", tz: Optional[tzinfo] = None,
     without one they keep the documented `fold=0` reading, which is the only
     thing a single call can decide.
 
-    `fraction` keeps a fraction of a second ("08:00:12.108") in the MT and US
-    date branches, which tick sources need; bar sources leave it off and read
+    `fraction` keeps a fraction of a second ("08:00:12.108") in the MT and
+    year-last date branches, which tick sources need; bar sources leave it off and read
     whole seconds, as before. The other branches keep a fraction either way.
     """
     s = date_str.strip()
@@ -702,10 +865,15 @@ def parse_ts(date_str: str, time_str: str = "", tz: Optional[tzinfo] = None,
         return _wall(
             datetime(int(yyyy), int(mm), int(dd), hh, mi, ss, us), tz, clock)
 
-    # US date: "01/02/2020" or "01-02-2020" — wall clock, needs `tz`.
+    # The year last: "01/02/2020" or "01-02-2020" — wall clock, needs `tz`.
+    # Day first or month first, in the order of the file (see "Dates with the
+    # year last"); month first without one.
     m = _RE_US.match(s)
     if m:
-        mo, dd, yyyy = m.groups()
+        a, b, yyyy = m.groups()
+        order = _DATE_ORDER.get()
+        mo, dd = (order.month_day(int(a), int(b), int(yyyy), s) if order is not None
+                  else (a, b))
         tp = t.split(":") if t else ["0", "0", "0"]
         hh = int(tp[0]) if len(tp) > 0 else 0
         mi = int(tp[1]) if len(tp) > 1 else 0
@@ -1022,6 +1190,10 @@ class _Counts(dict):
         # "Volume"): when not, the parsers' records are checked and carried
         # without it, so a volume column never refuses a file written without.
         self.read_volume = True
+        # Whether the source has MetaTrader's tick volume (<TICKVOL>, or the
+        # 7th column of a file without a header row): when it has no volume
+        # column besides, the conversion says so (see "Volume").
+        self.tick_volume = False
 
 
 def _audit(stats, rec: Dict, row: int, tick: bool = False, unit: str = "row") -> None:
@@ -1192,7 +1364,10 @@ def write_ticks_v2(path: str, ticks: List[Dict], symbol: str,
 #            never traded volume; never written
 #   off      written without volume, as asked (--no-volume)
 #   none     the source has no volume column
-#   zero     the column holds only 0 (an FX broker's <VOL>, quote ticks)
+#   tick     the source's only count is MetaTrader's tick volume: a file with
+#            <TICKVOL> and no <VOL>, or one without a header row (whose 7th
+#            column is the tick volume)
+#   zero    the column holds only 0 (an FX broker's <VOL>, quote ticks)
 #   source   written from the source's volume column
 #
 # A volume that is not a number, negative or above MAX_VOLUME refuses the file
@@ -1211,20 +1386,24 @@ VOLUME_SAYS = {
     "quoted": "Volume: not written. The size columns of a Dukascopy export are quoted "
               "sizes, not traded volume.",
     "none":   "Volume: the source has no volume column; the file is written without volume.",
-    "off":    "Volume: not written, as asked.",
+    "tick":   "Volume: not written (tick volume). MetaTrader's tick volume counts price "
+              "changes, not trades.",
+    "off":   "Volume: not written, as asked.",
 }
 
 
-def volume_of(records: List[Dict], fmt: str, no_volume: bool = False) -> str:
+def volume_of(records: List[Dict], fmt: str, no_volume: bool = False,
+              tick_volume: bool = False) -> str:
     """Which volume `records` are written with (a key of VOLUME_SAYS). A
     payload written without volume loses the records' "volume". A record
     without one among records that have it gets a volume that is not a
-    number, so the writer refuses the payload and names it."""
+    number, so the writer refuses the payload and names it. `tick_volume`:
+    the source has MetaTrader's tick volume, which the parser did not read."""
     carrying, nonzero = 0, False
     if not (fmt in QUOTED_SIZE_FORMATS or no_volume):
         carrying = sum(1 for r in records if "volume" in r)
         nonzero = carrying == len(records) and any(r["volume"] != 0.0 for r in records)
-    state = _volume_state(fmt, no_volume, carrying, len(records), nonzero)
+    state = _volume_state(fmt, no_volume, carrying, len(records), nonzero, tick_volume)
     if state == "mixed":
         for r in records:
             r.setdefault("volume", math.nan)
@@ -1236,7 +1415,7 @@ def volume_of(records: List[Dict], fmt: str, no_volume: bool = False) -> str:
 
 
 def _volume_state(fmt: str, no_volume: bool, carrying: int, total: int,
-                  nonzero: bool) -> str:
+                  nonzero: bool, tick_volume: bool = False) -> str:
     """volume_of's rule for `total` records of which `carrying` have a
     volume, `nonzero` when one of them is not 0: a key of VOLUME_SAYS, or
     "mixed" when only some records carry one (they are written as "source",
@@ -1246,7 +1425,7 @@ def _volume_state(fmt: str, no_volume: bool, carrying: int, total: int,
     if no_volume:
         return "off"
     if carrying == 0:
-        return "none"
+        return "tick" if tick_volume else "none"
     if carrying < total:
         return "mixed"
     return "source" if nonzero else "zero"
@@ -1733,8 +1912,8 @@ def duka_web_export_name(path: str) -> DukaWebExport:
     if per is None:
         # seconds (no BAR6 timeframe is shorter than a minute), weeks, months
         raise ValueError(
-            f"{os.path.basename(path)} holds bars of {text}. A bar file holds bars of one "
-            f"of {', '.join(str(t) for t in TIMEFRAMES)} minutes; export the data "
+            f"{os.path.basename(path)} holds bars of {text}. A bar file holds bars of "
+            f"{_sizes_text()} minutes; export the data "
             f"from Dukascopy again in one of those sizes, or as ticks.")
     return DukaWebExport(False, count * per, side, text)
 
@@ -2291,6 +2470,11 @@ def parse_mt4(path: str, tf_min: int, progress: ProgressFn = None,
 
     Also handles MT5 (same layout, tab- or comma-delimited).
     Handles optional combined datetime column (no separate time col).
+    Without a header row (MetaTrader 4's History Center export), the columns
+    are date, time, the four prices and the tick volume:
+      2024.01.02,08:00,16560.0,16565.0,16555.0,16560.0,312
+    The tick volume is never read; `stats.tick_volume` notes that the file has
+    one, so a conversion without <VOL> says why it wrote no volume.
 
     A header naming a SPREAD column keeps the bar's spread (see "A spread per
     bar" above). The spread is in points; `point` is the price of one point.
@@ -2312,6 +2496,9 @@ def parse_mt4(path: str, tf_min: int, progress: ProgressFn = None,
         date_col, time_col, o_col, h_col, l_col, c_col = 0, 1, 2, 3, 4, 5
         sp_col = -1
         vol_col = -1          # <VOL>, the real volume; never <TICKVOL> (price changes)
+        tick_col = -1         # <TICKVOL>, only noted
+        headed = False
+        seventh = False       # a row without a header has a 7th column (tick volume)
         for i, raw in enumerate(reader):
             row = [c.strip().strip("<>\"") for c in raw if raw]
             if not row:
@@ -2334,7 +2521,11 @@ def parse_mt4(path: str, tf_min: int, progress: ProgressFn = None,
                         elif h == "CLOSE":  c_col    = ci
                         elif h == "SPREAD": sp_col   = ci
                         elif h == "VOL":    vol_col  = ci
+                        elif h == "TICKVOL": tick_col = ci
+                    headed = True
                     continue
+            if not headed and len(row) > 6:
+                seventh = True
             if len(row) <= max(o_col, h_col, l_col, c_col, sp_col):
                 skipped += 1
                 continue
@@ -2368,6 +2559,8 @@ def parse_mt4(path: str, tf_min: int, progress: ProgressFn = None,
             progress(f"  Spread column kept: a point is {unit:g} "
                      + ("(given)" if point is not None else
                         f"({decimals} decimals in the prices)"))
+    if isinstance(stats, _Counts) and (tick_col >= 0 or seventh):
+        stats.tick_volume = True
     # Checked as written: after the spread, which moves every price.
     for bar, line in zip(bars, lines):
         _audit(stats, bar, line)
@@ -2504,7 +2697,8 @@ def parse_ninjatrader(path: str, tf_min: int, progress: ProgressFn = None,
     NinjaTrader bar export (several layouts):
       20200102 070500;11430;11439;11428;11430;100          (compact yyyymmdd hhmmss)
       20200102;070500;11430;11439;11428;11430;100          (date and time in two fields)
-      01/02/2020 07:05:00;11430;11439;11428;11430;100      (US date)
+      01/02/2020 07:05:00;11430;11439;11428;11430;100      (the year last; see
+                                                           "Dates with the year last")
       2020-01-02 07:05:00;11430;11439;11428;11430;100      (ISO date)
       20200102;11430;11439;11428;11430;100                 (daily bar: the date alone)
     Separator: ; or ,   |   OHLCV order: open, high, low, close
@@ -2613,8 +2807,8 @@ def parse_binance(path: str, tf_min: int, progress: ProgressFn = None,
                   tz: Optional[tzinfo] = None,
                   stats: Optional[Dict[str, int]] = None) -> List[Bar]:
     """
-    Binance historical klines CSV from data.binance.vision (monthly ZIP/CSV downloads)
-    and Binance API OHLCV export.
+    Binance historical klines CSV from data.binance.vision (the monthly
+    downloads, unpacked from its ZIP download) and Binance API OHLCV export.
 
     Official 12-column format:
       open_time,open,high,low,close,volume,close_time,quote_asset_volume,
@@ -2904,6 +3098,12 @@ FORMATS: Dict[str, tuple] = {
 SPREAD_FORMATS = ("mt4", "mt5", "mt4hst")
 
 
+#: A row of MetaTrader 4's bar export without a header row:
+#: 2024.01.02,08:00,16560.0,16565.0,16555.0,16560.0,312
+_MT4_HEADERLESS = re.compile(r"\d{4}\.\d{2}\.\d{2},\d{2}:\d{2}(:\d{2})?"
+                             r"(,[-+]?\d+(\.\d+)?){4},\d+$")
+
+
 def detect_format(path: str) -> str:
     """Heuristically guess the input format from file extension and content."""
     ext = Path(path).suffix.lower()
@@ -2936,6 +3136,12 @@ def detect_format(path: str) -> str:
         if "<bid>" in sample and "<ask>" in sample:
             return "mt5ticks"
         if "<date>" in sample or "<open>" in sample:
+            return "mt4"
+        # MetaTrader 4's export without a header row: date, time, four prices
+        # and the tick volume. Read as a plain CSV, its tick volume would be
+        # written as volume.
+        rows = [ln.strip() for ln in lines if ln.strip()]
+        if rows and all(_MT4_HEADERLESS.match(r) for r in rows):
             return "mt4"
         # A NinjaTrader tick export: the compact stamp with a seven-digit fraction.
         if re.search(r"\d{8} \d{6} \d{7}[;,]", sample):
@@ -3097,8 +3303,8 @@ def _rows_in_text(size: int, head: bytes) -> int:
 
 def estimate_rows(path: str, fmt: str) -> int:
     """About how many rows `path` holds, without reading more than a sample:
-    an MT4 .hst file from its record size, a ZIP from its largest member's
-    uncompressed size, a text file from the length of its first rows."""
+    an MT4 .hst file from its record size, a text file from the length of its
+    first rows."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         head = f.read(_ROW_SAMPLE_BYTES)
@@ -3106,14 +3312,6 @@ def estimate_rows(path: str, fmt: str) -> int:
         version = struct.unpack_from("<I", head, 0)[0]
         record = 60 if version == 401 else 44
         return max(0, (size - 148) // record)
-    if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as z:
-            members = [i for i in z.infolist() if not i.is_dir()]
-            if not members:
-                return 0
-            biggest = max(members, key=lambda i: i.file_size)
-            with z.open(biggest) as f:
-                return _rows_in_text(biggest.file_size, f.read(_ROW_SAMPLE_BYTES))
     return _rows_in_text(size, head)
 
 
@@ -3414,12 +3612,15 @@ def _merge_runs(runs: List[Tuple[str, int]], dst: Optional[str]) -> int:
 
 
 def _sort_spill(src: str, count: int, dst: Optional[str], workdir: str,
-                offset: int = 0) -> int:
+                offset: int = 0, src_done: Optional[Callable[[], None]] = None) -> int:
     """Write the `count` tick records of `src` (from byte `offset`) to `dst`
     in time order, ties in file order -- what sorted(ticks, key=time) gives
     the whole list -- holding at most SORT_RUN_TICKS of them in memory; with
     `dst` None only count. Returns the ticks that share a time with the tick
-    before them in that order. The runs live in `workdir` and are removed."""
+    before them in that order. The runs live in `workdir` and are removed.
+    `src_done` is called once the runs hold every record, before any merge:
+    a caller that no longer needs `src` removes it there, so the disk holds
+    the runs and `dst`, not `src` as well."""
     size = _TICK_RECORD.size
     run = max(1, SORT_RUN_TICKS)
     fan_in = max(2, MERGE_FAN_IN)
@@ -3466,6 +3667,8 @@ def _sort_spill(src: str, count: int, dst: Optional[str], workdir: str,
                                             [(key & mask) * size for key in keys[j:j + (1 << 16)]]]))
                 del keys, data
                 runs.append((path, k))
+        if src_done is not None:
+            src_done()
         while len(runs) > fan_in:
             merged: List[Tuple[str, int]] = []
             for g in range(0, len(runs), fan_in):
@@ -3643,6 +3846,7 @@ def _stream(scratch: _Scratch, input_path: str, output_path: str, symbol: str,
         f.write(bytes(header))
         ticks = _spill_ticks(TICK_STREAMS[fmt](input_path, progress, source_tz, stats, end),
                              f, 0.0 if as_ticks else math.nan)
+    _settle_dates(progress)
     n = ticks.count
     if not as_ticks and progress:
         progress(f"  Aggregating {n:,} ticks -> M{tf_min} bars")
@@ -3657,9 +3861,11 @@ def _stream(scratch: _Scratch, input_path: str, output_path: str, symbol: str,
         if as_ticks:
             duplicates = _sort_spill(spill, n, None, scratch.dir, offset=header)
         else:
+            # The unsorted copy goes once the runs hold its ticks: the disk then
+            # holds the runs and the sorted copy, twice 32 bytes per tick.
             in_order = scratch.new("sorted")
-            duplicates = _sort_spill(spill, n, in_order, scratch.dir)
-            scratch.drop(spill)
+            duplicates = _sort_spill(spill, n, in_order, scratch.dir,
+                                     src_done=lambda done=spill: scratch.drop(done))
             spill = in_order
     else:
         duplicates = ticks.repeats
@@ -3795,8 +4001,14 @@ def convert(input_path: str, output_path: str, symbol: str, tf_min: int,
             tz: Optional[str] = None,
             ignore_memory_check: bool = False,
             point: Optional[float] = None,
-            no_volume: bool = False) -> dict:
+            no_volume: bool = False,
+            date_order: Optional[str] = None) -> dict:
     """Convert input_path -> BAR6 output_path.
+
+    date_order: "dmy" or "mdy", the order of day and month in dates with the
+             year last (DD/MM/YYYY or MM/DD/YYYY, slashes or dashes). None:
+             the file's dates decide it, and a file they do not decide is
+             refused with DateOrderUnknown (see "Dates with the year last").
 
     no_volume: write the file without volume even when the source has a
              volume column (see "Volume"). The returned dict's `volume` says
@@ -3869,6 +4081,13 @@ def convert(input_path: str, output_path: str, symbol: str, tf_min: int,
 
     if fmt not in FORMATS:
         raise ValueError(f"Unknown format {fmt!r}. Run --formats to list valid options.")
+    # Every format but the .hst binary is a text file. A ZIP archive (as
+    # data.binance.vision serves its CSVs) is refused with what to do, not
+    # read as text and answered with "No bars could be parsed".
+    if fmt != "mt4hst" and zipfile.is_zipfile(input_path):
+        raise ValueError(
+            f"{os.path.basename(input_path)} is a ZIP archive. DataConvert reads the CSV "
+            f"or text file inside it: unpack the archive and convert that file.")
 
     # Settle the source timezone BEFORE any parsing. require_tz raises
     # SourceTimezoneRequired for a wall-clock format with no --tz, so an import
@@ -3882,16 +4101,126 @@ def convert(input_path: str, output_path: str, symbol: str, tf_min: int,
                 f"exports; format {fmt!r} has no spread column.")
         if not (point > 0 and math.isfinite(point)):
             raise ValueError(f"A point is a price step above zero; got {point!r}.")
+    if date_order is not None and date_order not in DATE_ORDERS:
+        raise ValueError(f"A date order is one of {', '.join(DATE_ORDERS)}; got {date_order!r}.")
+    if not as_ticks and tf_min not in TIMEFRAMES:
+        raise ValueError(
+            f"A bar file is written with bars of {_sizes_text()} minutes; the timeframe "
+            f"given is {tf_min:,} minutes. Choose one of those (--tf), or write the ticks "
+            f"of a tick file as they are (--ticks).")
     # The memory the conversion will need, said before it starts, and refused
     # when the computer does not have it: an out-of-memory error after a long
     # run tells the user nothing they could have acted on.
     check_memory(input_path, fmt, progress, ignore=ignore_memory_check, as_ticks=as_ticks)
-    stats = new_conversion_counts()
-    stats.read_volume = not (no_volume or fmt in QUOTED_SIZE_FORMATS)
     if progress and source_tz is not None:
         carried = (f"zone rules carried by DataConvert, IANA {ZONES_VERSION}; "
                    if is_carried(source_tz) else "")
         progress(f"Source timezone: {tz} ({carried}timestamps converted to UTC on import)")
+
+    # The order of dates with the year last is the file's (see "Dates with the
+    # year last"): known after its rows are read, and before anything is
+    # written. A day-first file read month first is read once more.
+    if date_order is not None:
+        order = _DateOrder(date_order)
+    elif fmt in FORMAT_DATE_ORDER:
+        order = _DateOrder(*FORMAT_DATE_ORDER[fmt])
+    else:
+        order = _DateOrder()
+    token = _DATE_ORDER.set(order)
+    try:
+        try:
+            return _parse_and_write(input_path, output_path, symbol, tf_min, fmt, progress,
+                                    as_ticks, col_map, source_tz, point, no_volume)
+        except _ReadAgain as again:
+            if progress:
+                progress(f"Dates: {again.because} is a date only day first; the file is "
+                         f"read again, day first.")
+            _DATE_ORDER.set(_DateOrder(
+                again.order, f"{again.because} is a date only {_ORDER_WORDS[again.order]}"))
+            return _parse_and_write(input_path, output_path, symbol, tf_min, fmt, progress,
+                                    as_ticks, col_map, source_tz, point, no_volume)
+    finally:
+        _DATE_ORDER.reset(token)
+
+
+def _settle_dates(progress: ProgressFn) -> None:
+    """The date order of the conversion running, settled once its rows are
+    read (_DateOrder.settle); nothing outside a conversion."""
+    order = _DATE_ORDER.get()
+    if order is not None:
+        order.settle(progress)
+
+
+# =============================================================================
+# The spacing of the bars
+# =============================================================================
+#
+# A bar file's header names the size of its bars, and everything that reads
+# it (an aggregator, an ATR of N bars, a session gate) takes the bars to be
+# that size. DataConvert writes the bars a source holds and does not combine
+# them into longer ones, so a bar source is written only when its bars are
+# spaced by the timeframe given: the median of the positive spacings between
+# them (the lower middle value of an even number, so a spacing that occurs)
+# must be the timeframe. A median holds against the gaps real data has
+# (weekends, holidays, a session's first bar at :30 in an hourly file).
+# Bars made from ticks (every tick format streams, see _stream) are spaced on
+# the timeframe's grid by construction and are not measured.
+
+
+def _spacing_words(ms: int) -> str:
+    """A spacing in words: days, minutes or seconds."""
+    if ms % 86_400_000 == 0:
+        n = ms // 86_400_000
+        return f"{n:,} day" + ("" if n == 1 else "s")
+    if ms % 60_000 == 0:
+        n = ms // 60_000
+        return f"{n:,} minute" + ("" if n == 1 else "s")
+    s = ms / 1000
+    return f"{s:,g} second" + ("" if s == 1 else "s")
+
+
+def refuse_spacing(bars: List[Bar], tf_min: int) -> None:
+    """Raise ValueError when the median spacing of `bars`, in time order as
+    every bar parser returns them, is not `tf_min` minutes (see "The spacing
+    of the bars"). Fewer than two distinct bar times have no spacing. Counted
+    per distinct spacing, so the memory a conversion needs does not grow."""
+    counts: Dict[int, int] = {}
+    total = 0
+    for i in range(1, len(bars)):
+        gap = bars[i]["ts"] - bars[i - 1]["ts"]
+        if gap > 0:
+            counts[gap] = counts.get(gap, 0) + 1
+            total += 1
+    if not total:
+        return
+    middle, seen = (total - 1) // 2, 0
+    for median in sorted(counts):
+        seen += counts[median]
+        if seen > middle:
+            break
+    if median == tf_min * 60_000:
+        return
+    minutes = median // 60_000 if median % 60_000 == 0 else None
+    fix = (f"convert it with --tf {minutes}." if minutes in TIMEFRAMES else
+           f"bars of {_spacing_words(median)} are not written: a bar file holds bars of "
+           f"{_sizes_text()} minutes.")
+    raise ValueError(
+        f"The bars of this file are {_spacing_words(median)} apart (the median spacing "
+        f"of its {len(bars):,} bars), and the timeframe given is "
+        f"{_spacing_words(tf_min * 60_000)}. "
+        f"DataConvert writes the bars a file holds and does not combine them into "
+        f"longer ones: {fix} Nothing was written.")
+
+
+def _parse_and_write(input_path: str, output_path: str, symbol: str, tf_min: int,
+                     fmt: str, progress: ProgressFn, as_ticks: bool,
+                     col_map: Optional[Dict[str, int]], source_tz: Optional[tzinfo],
+                     point: Optional[float], no_volume: bool) -> dict:
+    """convert() once its arguments are checked: read the file as `fmt` and
+    write the output. Raises _ReadAgain (before writing) when the file's
+    dates are day first and were read month first."""
+    stats = new_conversion_counts()
+    stats.read_volume = not (no_volume or fmt in QUOTED_SIZE_FORMATS)
 
     # Tick output path
     if as_ticks:
@@ -3927,10 +4256,15 @@ def convert(input_path: str, output_path: str, symbol: str, tf_min: int,
                          point=point)
     else:
         bars = parser_fn(input_path, tf_min, progress, tz=source_tz, stats=stats)
+    _settle_dates(progress)
     if not bars:
         raise ValueError("No bars could be parsed from the input file")
     _refuse_audited_with_counts(stats, output_path, progress)
-    volume = volume_of(bars, fmt, no_volume)
+    # Bars repeating a time are refused by the writer, naming them: that
+    # refusal comes first, the spacing is measured on a file without them.
+    if not stats.get("duplicate_timestamps"):
+        refuse_spacing(bars, tf_min)
+    volume = volume_of(bars, fmt, no_volume, getattr(stats, "tick_volume", False))
     _say_replacing(output_path, progress)
 
     if progress:
@@ -4134,7 +4468,7 @@ def run_gui() -> None:
 
     root = tk.Tk()
     root.title("DataConvert - BAR6")
-    root.geometry("740x580")
+    root.geometry("740x620")
     root.minsize(640, 480)
     root.configure(bg=C["bg"])
 
@@ -4227,6 +4561,17 @@ def run_gui() -> None:
     v_tz_desc = tk.StringVar(value="")
     tk.Label(tz_inner, textvariable=v_tz_desc, bg=C["bg"], fg=C["muted"],
              font=(C["ui"][0], 8), justify="left").pack(side="left", padx=8)
+
+    # The order of day and month in dates with the year last (the command
+    # line's --date-order): auto lets the file's dates decide it.
+    date_orders = {"auto": None, "day first (DD/MM/YYYY)": "dmy",
+                   "month first (MM/DD/YYYY)": "mdy"}
+    v_date_order = tk.StringVar(value="auto")
+    order_row = tk.Frame(main, bg=C["bg"])
+    order_row.pack(fill="x", pady=(0, 8))
+    lbl(order_row, "Date order (dates with the year last)")
+    ttk.Combobox(order_row, textvariable=v_date_order, values=list(date_orders),
+                 state="readonly", width=26).pack(anchor="w")
 
     def on_fmt_change(*_):
         val = v_format.get()
@@ -4408,14 +4753,15 @@ def run_gui() -> None:
 
     sym_frame = tk.Frame(r2, bg=C["bg"])
     sym_frame.grid(row=0, column=0, sticky="ew", padx=(0, 12))
-    lbl(sym_frame, "Symbol (max 15 chars)")
+    lbl(sym_frame, "Symbol (max 16 chars)")
     entry_widget(sym_frame, v_symbol).pack(fill="x", ipady=4)
 
     tf_frame = tk.Frame(r2, bg=C["bg"])
     tf_frame.grid(row=0, column=1, sticky="w")
     lbl(tf_frame, "Timeframe (min)")
     ttk.Combobox(tf_frame, textvariable=v_tf,
-                 values=[str(t) for t in TIMEFRAMES], width=8).pack(ipady=2)
+                 values=[str(t) for t in TIMEFRAMES], width=8,
+                 state="readonly").pack(ipady=2)
 
     # The price of one point of an MT4/MT5 spread column. Empty: read from the
     # file (the .hst header's digits, or the decimals of the CSV's prices).
@@ -4596,16 +4942,22 @@ def run_gui() -> None:
         no_volume = v_no_volume.get()
         active_col_map = dict(_col_map) if _col_map else None
         tz_spec = v_tz.get().strip() or None
+        date_order = date_orders.get(v_date_order.get())
 
         def worker(ignore_memory=False):
             try:
                 result = convert(inp, out, sym, tf, fmt, log,
                                  as_ticks=as_ticks, col_map=active_col_map,
                                  tz=tz_spec, ignore_memory_check=ignore_memory,
-                                 point=point, no_volume=no_volume)
+                                 point=point, no_volume=no_volume,
+                                 date_order=date_order)
                 root.after(0, lambda: on_done(result))
             except NotEnoughMemory as exc:
                 root.after(0, lambda e=exc: on_memory(e))
+            except DateOrderUnknown as exc:
+                # The window's text names its field, not the command-line option.
+                root.after(0, lambda e=exc: on_error(
+                    e.reason + (" The Date order field sets the order." if e.option else "")))
             except Exception as exc:
                 root.after(0, lambda e=exc: on_error(str(e)))
 
@@ -4710,7 +5062,7 @@ def main() -> None:
     parser.add_argument("input",   nargs="?", help="Input file (CSV or .hst)")
     parser.add_argument("output",  nargs="?", help="Output .bin file path")
     parser.add_argument("--symbol",  "-s",  help="Symbol name (e.g. DEU.IDX-EUR)")
-    parser.add_argument("--tf",      "-t",  type=int, help="Timeframe in minutes (1, 5, 15, 60, )")
+    parser.add_argument("--tf",      "-t",  type=int, help=f"Timeframe in minutes ({_sizes_text()})")
     parser.add_argument("--format",  "-f",  choices=list(FORMATS.keys()),
                         help="Input format (default: auto-detect)")
     parser.add_argument("--ticks",  action="store_true",
@@ -4737,6 +5089,12 @@ def main() -> None:
     parser.add_argument("--no-volume", action="store_true",
                         help="Write the file without volume, even when the source has a "
                              "volume column")
+    parser.add_argument("--date-order", choices=DATE_ORDERS,
+                        help="The order of day and month in dates with the year last "
+                             "(DD/MM/YYYY or MM/DD/YYYY, slashes or dashes): dmy day "
+                             "first, mdy month first. Default: the file's dates decide "
+                             "it, and a file none of whose dates has a day above 12 is "
+                             "refused.")
     parser.add_argument("--gui",    action="store_true", help="Launch GUI")
     parser.add_argument("--info",   metavar="FILE",      help="Print header info of a .bin file")
     parser.add_argument("--formats", action="store_true", help="List all supported input formats")
@@ -4774,7 +5132,8 @@ def main() -> None:
         result = convert(args.input, args.output, args.symbol, args.tf or 0,
                          fmt=args.format, progress=print, as_ticks=args.ticks,
                          tz=args.tz, ignore_memory_check=args.ignore_memory_check,
-                         point=args.point, no_volume=args.no_volume)
+                         point=args.point, no_volume=args.no_volume,
+                         date_order=args.date_order)
         # `convert` already printed the full count line through
         # `progress`. This repeats the one count that is a LOSS, on stderr, so
         # it survives a run whose stdout is piped into a log nobody reads and

@@ -15,13 +15,13 @@ your own tooling.
 | `mt5ticks`     | MT5 tick export (`<DATE> <TIME> <BID> <ASK> <LAST> <VOLUME> <FLAGS>`) |
 | `ninjatraderticks` | NinjaTrader 8 tick export (`yyyyMMdd HHmmss fffffff;last;bid;ask;volume`) |
 | `genericticks` | Any tick CSV whose header names a time, a bid and an ask column  |
-| `mt4`          | MT4 bar CSV (`<DATE>,<TIME>,<OPEN>,<HIGH>,<LOW>,<CLOSE>,...,<SPREAD>`) |
+| `mt4`          | MT4 bar CSV (`<DATE>,<TIME>,<OPEN>,<HIGH>,<LOW>,<CLOSE>,...,<SPREAD>`), also without the header row (`2024.01.02,08:00,` four prices, the tick volume) |
 | `mt4hst`       | MT4 `.hst` binary history file (versions 400 and 401)            |
 | `mt5`          | MT5 bar CSV (same layout as MT4, tab or comma delimited)          |
 | `tradingview`  | TradingView export (`time,open,high,low,close,volume`)           |
-| `ninjatrader`  | NinjaTrader bar CSV (intraday, or daily bars without a time)      |
+| `ninjatrader`  | NinjaTrader bar CSV (intraday; a daily export is read and not written, see "NinjaTrader daily bars") |
 | `tradestation` | TradeStation bar CSV                                             |
-| `binance`      | Binance klines CSV from [data.binance.vision](https://data.binance.vision/) (12 columns, ms timestamps) |
+| `binance`      | Binance klines CSV from [data.binance.vision](https://data.binance.vision/) (12 columns, ms timestamps), unpacked from its ZIP download: a ZIP archive is refused |
 | `bybit`        | Bybit / Kraken / Coinbase OHLCV CSV (Unix-second timestamps, `open_time` header) |
 | `generic`      | Auto-detects any OHLCV CSV (column names or positional), with an optional manual column-mapping dialog in the GUI |
 
@@ -50,6 +50,19 @@ python dataconvert.py BTCUSDT-1h-2024-01.csv out.bin --symbol BTCUSDT --tf 60 --
 python dataconvert.py BTCUSDT_1_2023.csv out.bin --symbol BTCUSDT --tf 1 --format bybit
 python dataconvert.py testcsvs/SYN.IDX-USD_ninjatrader_M1.txt out.bin --symbol SYN.IDX-USD --tf 1 --format ninjatrader --tz UTC --no-volume
 ```
+
+### Timeframe (`--tf`)
+
+A bar file holds bars of **1, 5, 10, 15, 30 or 60 minutes**, the sizes
+partiqon works with; another `--tf` is refused before the file is read (the
+GUI's **Timeframe** offers these). Ticks become bars of `--tf` minutes. A bar
+source is written with the size of its bars: DataConvert does not combine bars
+into longer ones, so a file whose bars are not `--tf` minutes apart is refused,
+and the message names their spacing and the `--tf` to use. The spacing is the
+median of the gaps between the bars, so weekends, holidays and a session's
+first bar at :30 in an hourly file do not decide it. A file with bars repeating
+a time is refused for those bars first (section "Records that cannot be market
+data").
 
 ### Source timezone (`--tz`)
 
@@ -94,6 +107,25 @@ Note that MT4's `.hst` `CTM` field looks like a Unix timestamp and is not one â€
 it is the broker's server wall clock encoded as though it were UTC â€” which is
 why `mt4hst` needs `--tz` like the CSV formats do.
 
+### Dates with the year last (`--date-order`)
+
+`02/01/2024` is 2 January day first and 1 February month first. A date with
+the year last (`DD/MM/YYYY`, `MM/DD/YYYY`, `DD-MM-YYYY`, `MM-DD-YYYY`) is
+read in one order for the whole file, and the file's dates decide it:
+
+* a date that is a calendar date only day first (`13/01/2024`) makes the file
+  day first; one that is a date only month first (`01/13/2024`) makes it month
+  first. The log says which, in a line starting `Dates:`;
+* a file none of whose dates has a day above 12 is refused, with the two
+  readings of its first date; `--date-order dmy` (day first) or
+  `--date-order mdy` (month first), in the GUI **Date order**, reads it in
+  that order;
+* a file with dates in both orders is refused, also with `--date-order`;
+* a `tradestation` export is read month first, as TradeStation writes it,
+  unless `--date-order` says otherwise.
+
+A refused file writes nothing.
+
 Utility commands:
 
 ```bash
@@ -132,8 +164,8 @@ with the time zone of its stamps, then `Open,High,Low,Close,Volume`, and every
 stamp carries its UTC offset, so `--tz` is not needed. One file holds one side
 of the quote, and its name says which (`_BID_` or `_ASK_`) and whether it holds
 bars (`_1Minute_`, `_1Hour_`, `_1Day_`) or ticks (`_1Tick_`). A bar file is
-written as the bars it holds, at its own bar size (`--tf` must match it); a
-tick file becomes bars of `--tf` minutes, or raw ticks with `--ticks`. Prices
+written as the bars it holds, at its own bar size (`--tf` must match it; a
+`_1Day_` file is not written, section "Timeframe"); a tick file becomes bars of `--tf` minutes, or raw ticks with `--ticks`. Prices
 are written with bid = ask: the conversion says which side it read and that the
 file holds no spread, and a backtest on it charges the spread set for the run.
 Convert the BID and the ASK file to different names (the window offers
@@ -180,8 +212,10 @@ A row of exactly six fields whose first field is a bare date (`yyyymmdd`) is
 read as one daily bar: the date, then open, high, low, close and volume.
 **A daily bar's time is 00:00 of its date in the source timezone** (`--tz`):
 with `--tz UTC` the bar of 2 January 2024 starts at 2024-01-02 00:00 UTC, with
-`--tz America/New_York` at 05:00 UTC. Such a file is converted with
-`--tf 1440` and is detected as `ninjatrader` automatically. The date and the
+`--tz America/New_York` at 05:00 UTC. Such a file is detected as
+`ninjatrader` automatically, and it is **not written**: a bar file holds bars of
+1 to 60 minutes (section "Timeframe"), so `--tf 1440` is refused, and at a
+smaller `--tf` the file is refused for the spacing of its bars. The date and the
 time in two fields (`20240102;070000;...`) makes seven fields and is read as an
 intraday bar, as before; a six-digit open such as `123000.5` is a price, never
 a time.
@@ -212,17 +246,18 @@ with volume" or "ticks with volume"). The column read per format:
 | Format | Column written as volume |
 |--------|--------------------------|
 | `ninjatrader`, `ninjatraderticks` | the field after the close (bars) or after the ask (ticks) |
-| `mt4`, `mt5` | `<VOL>`; `<TICKVOL>` is never read: it counts price changes, not trades |
+| `mt4`, `mt5` | `<VOL>`; `<TICKVOL>` is never read: it counts price changes, not trades. A file without a header row has only the tick volume, so none |
 | `mt4hst` | version 401: `real_vol`; version 400 holds only the tick volume, so none |
 | `mt5ticks` | `<VOLUME_REAL>`, else `<VOLUME>`; a quote tick's empty cell is 0 |
-| `tradingview`, `generic`, `genericticks`, `bybit` | the column headed exactly `volume` or `vol` (`generic`: also the 7th column of a file without a header, or the **Volume** field of **Map Columns...**) |
+| `tradingview`, `generic`, `genericticks`, `bybit` | the column headed exactly `volume` or `vol` (`generic`: also the 7th column of a file without a header, or the **Volume** field of **Map Columns...**; a file in MetaTrader's layout without a header row is read on auto as `mt4`) |
 | `binance` | column 6, the base asset volume |
 | `tradestation` | none: its `Up` and `Down` columns are not read as volume |
 | `dukascopy`, `dukascopyweb` | none: the size columns are quoted sizes, not traded volume |
 
 A file is written **without volume** (every volume field 0.0) when the source
-has no such column, when the column holds only 0 (most FX brokers' `<VOL>`),
-or with `--no-volume` (the GUI's **Write without volume**). The conversion says
+has no such column, when its only count is MetaTrader's tick volume (the log
+says "Volume: not written (tick volume)"), when the column holds only 0 (most
+FX brokers' `<VOL>`), or with `--no-volume` (the GUI's **Write without volume**). The conversion says
 which, in a line starting `Volume:`. Ticks made into bars sum their volumes.
 
 A volume that is negative, empty, not a number or above 10^15 refuses the
@@ -394,6 +429,38 @@ window's **Inspect .bin** shows the same lines for the file in its output
 field.
 
 ## Changes
+
+### December 2026
+
+* A date with the year last (`02/01/2024`) is read day first or month first
+  by the file's dates (section "Dates with the year last"); a file whose dates
+  do not decide it, or that has dates in both orders, is refused, and
+  `--date-order` (the GUI's **Date order**) gives the order. Such a date used to
+  be read month first in every file: a day-first file was converted with day
+  and month swapped up to the 12th of each month, and its rows from the 13th
+  on were skipped.
+* With the format on auto, a MetaTrader bar CSV without its header row
+  (`2024.01.02,08:00,` four prices and the tick volume) is read as `mt4`, and
+  its tick volume is not written as volume; the log says "Volume: not written
+  (tick volume)". Such a file used to be read as a plain CSV, and its 7th
+  column, the tick volume, was written as the bars' volume.
+* Ticks that are not in time order, converted into bars, take at most about
+  twice 32 bytes per tick of scratch disk space while they are sorted, as the
+  section Memory says: the unsorted scratch copy is removed once the sort
+  runs hold its ticks. It used to be removed after the merge, and the scratch
+  files took up to 96 bytes per tick.
+* A bar file is written with bars of 1, 5, 10, 15, 30 or 60 minutes only, and
+  a bar source only at the size of its bars (section "Timeframe"): a file
+  whose bars are not `--tf` minutes apart is refused, naming their spacing.
+  `--tf` used to be written into the header as given: 5-minute bars converted
+  with `--tf 60` were written under a header of 60 minutes, and any number
+  (`--tf 7`) was written. A NinjaTrader daily export, read since October 2026,
+  is not written (`--tf 1440` is refused).
+* A ZIP archive given as the input (data.binance.vision serves its CSVs as
+  ZIPs) is refused with a message that says to unpack it and convert the file
+  inside; it used to give "No bars could be parsed". `--help` named Binance's
+  ZIP downloads as read, and printed the `--tf` sizes as "(1, 5, 15, 60, )";
+  it now prints "1, 5, 10, 15, 30 or 60".
 
 ### November 2026
 
